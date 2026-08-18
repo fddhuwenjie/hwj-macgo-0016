@@ -216,7 +216,7 @@ func (s *Service) Consume(ctx context.Context, cmd ConsumeCommand) (*ConsumeResu
 		return nil, domain.ErrInvalidArgument
 	}
 	// 幂等检查
-	if existing, err := s.repo.GetConsumptionBatchByRequestID(ctx, cmd.ReservationID, cmd.RequestID); err == nil && existing != nil {
+	if existing, err := s.repo.GetConsumptionBatchByRequestID(ctx, "", cmd.RequestID); err == nil && existing != nil {
 		return &ConsumeResult{BatchID: existing.ID, Success: existing.Success, Reason: existing.FailureReason}, nil
 	} else if err != nil && !errors.Is(err, domain.ErrNotFound) {
 		return nil, err

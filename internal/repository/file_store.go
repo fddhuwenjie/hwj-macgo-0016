@@ -257,7 +257,7 @@ func (fs *FileStore) SaveConsumptionBatch(ctx context.Context, c *domain.Consump
 	}
 	fs.data.ConsumptionBatches[c.ID] = c
 	if c.RequestID != "" {
-		fs.data.ConsumeByRequest[c.ReservationID+":"+c.RequestID] = c
+		fs.data.ConsumeByRequest[c.RequestID] = c
 	}
 	return fs.persist()
 }
@@ -268,7 +268,7 @@ func (fs *FileStore) GetConsumptionBatchByRequestID(ctx context.Context, reserva
 	if fs.closed {
 		return nil, ErrStoreClosed
 	}
-	c, ok := fs.data.ConsumeByRequest[reservationID+":"+requestID]
+	c, ok := fs.data.ConsumeByRequest[requestID]
 	if !ok {
 		return nil, domain.ErrNotFound
 	}
