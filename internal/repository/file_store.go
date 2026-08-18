@@ -86,7 +86,81 @@ func (fs *FileStore) loadSnapshot() error {
 		return err
 	}
 	fs.data = &sd
+	fs.ensureMapsInitialized()
+	// 幂等索引可从主数据派生；重启后重建，避免快照中的索引与主数据漂移，
+	// 亦兼容旧快照中 ConsumeByRequest 仅以 request ID 为键的历史格式。
+	fs.rebuildIndexes()
 	return nil
+}
+
+// ensureMapsInitialized 保证从快照加载后所有数据映射均已初始化，
+// 兼容缺少某些字段的旧快照。
+func (fs *FileStore) ensureMapsInitialized() {
+	d := fs.data
+	if d.Tenants == nil {
+		d.Tenants = make(map[string]*domain.Tenant)
+	}
+	if d.Pools == nil {
+		d.Pools = make(map[string]*domain.QuotaPool)
+	}
+	if d.QuotaVersions == nil {
+		d.QuotaVersions = make(map[string]*domain.QuotaVersion)
+	}
+	if d.Allocations == nil {
+		d.Allocations = make(map[string]*domain.Allocation)
+	}
+	if d.Reservations == nil {
+		d.Reservations = make(map[string]*domain.Reservation)
+	}
+	if d.ConsumptionBatches == nil {
+		d.ConsumptionBatches = make(map[string]*domain.ConsumptionBatch)
+	}
+	if d.Releases == nil {
+		d.Releases = make(map[string]*domain.Release)
+	}
+	if d.Renewals == nil {
+		d.Renewals = make(map[string]*domain.Renewal)
+	}
+	if d.SettlementReceipts == nil {
+		d.SettlementReceipts = make(map[string]*domain.SettlementReceipt)
+	}
+	if d.LedgerEntries == nil {
+		d.LedgerEntries = make(map[string]*domain.LedgerEntry)
+	}
+	if d.AllocByRequest == nil {
+		d.AllocByRequest = make(map[string]*domain.Allocation)
+	}
+	if d.ResByRequest == nil {
+		d.ResByRequest = make(map[string]*domain.Reservation)
+	}
+	if d.ConsumeByRequest == nil {
+		d.ConsumeByRequest = make(map[string]*domain.ConsumptionBatch)
+	}
+}
+
+// rebuildIndexes 从主数据重建幂等索引，确保索引与持久化数据一致。
+// 索引可由主数据派生；重建后索引与主映射共享同一对象指针，杜绝二者漂移，
+// 并使重启后的幂等检查与落盘数据保持一致。
+func (fs *FileStore) rebuildIndexes() {
+	d := fs.data
+	d.AllocByRequest = make(map[string]*domain.Allocation)
+	for _, a := range d.Allocations {
+		if a.RequestID != "" {
+			d.AllocByRequest[a.PoolID+":"+a.RequestID] = a
+		}
+	}
+	d.ResByRequest = make(map[string]*domain.Reservation)
+	for _, r := range d.Reservations {
+		if r.RequestID != "" {
+			d.ResByRequest[r.PoolID+":"+r.RequestID] = r
+		}
+	}
+	d.ConsumeByRequest = make(map[string]*domain.ConsumptionBatch)
+	for _, c := range d.ConsumptionBatches {
+		if c.RequestID != "" {
+			d.ConsumeByRequest[c.ReservationID+":"+c.RequestID] = c
+		}
+	}
 }
 
 func (fs *FileStore) replayJournal() error {
@@ -257,7 +331,8 @@ func (fs *FileStore) SaveConsumptionBatch(ctx context.Context, c *domain.Consump
 	}
 	fs.data.ConsumptionBatches[c.ID] = c
 	if c.RequestID != "" {
-		fs.data.ConsumeByRequest[c.RequestID] = c
+		// 幂等作用域为 reservation+request 联合：不同预留即使复用同一 request ID 也不会互相覆盖
+		fs.data.ConsumeByRequest[c.ReservationID+":"+c.RequestID] = c
 	}
 	return fs.persist()
 }
@@ -268,12 +343,94 @@ func (fs *FileStore) GetConsumptionBatchByRequestID(ctx context.Context, reserva
 	if fs.closed {
 		return nil, ErrStoreClosed
 	}
-	c, ok := fs.data.ConsumeByRequest[requestID]
+	// 幂等作用域为 reservation+request 联合，必须同时匹配预留，避免跨预留误判为重试
+	c, ok := fs.data.ConsumeByRequest[reservationID+":"+requestID]
 	if !ok {
 		return nil, domain.ErrNotFound
 	}
 	copy := *c
 	return &copy, nil
+}
+
+// ApplyConsumption 原子地应用一次消耗：更新预留、记录消耗批次、写入账本分录，
+// 并维护 reservation+request 联合幂等索引。所有内存变更与一次持久化在同一把锁内完成；
+// 若持久化失败则回滚内存变更，使内存状态、查询视图与磁盘快照保持一致，不留下部分更新。
+func (fs *FileStore) ApplyConsumption(ctx context.Context, res *domain.Reservation, batch *domain.ConsumptionBatch, entry *domain.LedgerEntry) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.closed {
+		return ErrStoreClosed
+	}
+	d := fs.data
+
+	// 记录将被覆盖的旧值，持久化失败时据此回滚，避免内存与磁盘不一致的部分更新
+	prevRes, hadRes := d.Reservations[res.ID]
+	prevBatch, hadBatch := d.ConsumptionBatches[batch.ID]
+	prevEntry, hadEntry := d.LedgerEntries[entry.ID]
+
+	useResIdx := res.RequestID != ""
+	var resIdxKey string
+	var prevResIdx *domain.Reservation
+	var hadResIdx bool
+	if useResIdx {
+		resIdxKey = res.PoolID + ":" + res.RequestID
+		prevResIdx, hadResIdx = d.ResByRequest[resIdxKey]
+	}
+
+	useConsumeIdx := batch.RequestID != ""
+	var consumeIdxKey string
+	var prevConsumeIdx *domain.ConsumptionBatch
+	var hadConsumeIdx bool
+	if useConsumeIdx {
+		consumeIdxKey = batch.ReservationID + ":" + batch.RequestID
+		prevConsumeIdx, hadConsumeIdx = d.ConsumeByRequest[consumeIdxKey]
+	}
+
+	// 应用全部内存变更
+	d.Reservations[res.ID] = res
+	if useResIdx {
+		d.ResByRequest[resIdxKey] = res
+	}
+	d.ConsumptionBatches[batch.ID] = batch
+	if useConsumeIdx {
+		d.ConsumeByRequest[consumeIdxKey] = batch
+	}
+	d.LedgerEntries[entry.ID] = entry
+
+	if err := fs.persist(); err != nil {
+		// 回滚：恢复内存到持久化前的状态，使其与磁盘快照一致
+		if hadRes {
+			d.Reservations[res.ID] = prevRes
+		} else {
+			delete(d.Reservations, res.ID)
+		}
+		if hadBatch {
+			d.ConsumptionBatches[batch.ID] = prevBatch
+		} else {
+			delete(d.ConsumptionBatches, batch.ID)
+		}
+		if hadEntry {
+			d.LedgerEntries[entry.ID] = prevEntry
+		} else {
+			delete(d.LedgerEntries, entry.ID)
+		}
+		if useResIdx {
+			if hadResIdx {
+				d.ResByRequest[resIdxKey] = prevResIdx
+			} else {
+				delete(d.ResByRequest, resIdxKey)
+			}
+		}
+		if useConsumeIdx {
+			if hadConsumeIdx {
+				d.ConsumeByRequest[consumeIdxKey] = prevConsumeIdx
+			} else {
+				delete(d.ConsumeByRequest, consumeIdxKey)
+			}
+		}
+		return err
+	}
+	return nil
 }
 
 func (fs *FileStore) SaveRelease(ctx context.Context, r *domain.Release) error {

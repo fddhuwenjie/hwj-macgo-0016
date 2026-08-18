@@ -24,6 +24,7 @@ type Store interface {
 	GetReservationByRequestID(ctx context.Context, poolID, requestID string) (*domain.Reservation, error)
 	SaveConsumptionBatch(ctx context.Context, c *domain.ConsumptionBatch) error
 	GetConsumptionBatchByRequestID(ctx context.Context, reservationID, requestID string) (*domain.ConsumptionBatch, error)
+	ApplyConsumption(ctx context.Context, res *domain.Reservation, batch *domain.ConsumptionBatch, entry *domain.LedgerEntry) error
 	SaveRelease(ctx context.Context, r *domain.Release) error
 	SaveRenewal(ctx context.Context, r *domain.Renewal) error
 	SaveSettlementReceipt(ctx context.Context, s *domain.SettlementReceipt) error

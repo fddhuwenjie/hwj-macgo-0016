@@ -215,15 +215,19 @@ func (s *Service) Consume(ctx context.Context, cmd ConsumeCommand) (*ConsumeResu
 	if cmd.Amount <= 0 {
 		return nil, domain.ErrInvalidArgument
 	}
-	// 幂等检查
-	if existing, err := s.repo.GetConsumptionBatchByRequestID(ctx, "", cmd.RequestID); err == nil && existing != nil {
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// 幂等检查：作用域为 reservation+request 联合。
+	// 必须在乐观并发版本检查之前进行，否则成功的重试会因版本已递增而被误判为冲突；
+	// 检查与后续写入同处一把服务锁内，杜绝“检查通过但尚未写入”的并发空窗，
+	// 也避免不同预留复用同一 request ID 时被误判为对方的重试。
+	if existing, err := s.repo.GetConsumptionBatchByRequestID(ctx, cmd.ReservationID, cmd.RequestID); err == nil && existing != nil {
 		return &ConsumeResult{BatchID: existing.ID, Success: existing.Success, Reason: existing.FailureReason}, nil
 	} else if err != nil && !errors.Is(err, domain.ErrNotFound) {
 		return nil, err
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	res, err := s.repo.GetReservation(ctx, cmd.ReservationID)
 	if err != nil {
@@ -266,13 +270,9 @@ func (s *Service) Consume(ctx context.Context, cmd ConsumeCommand) (*ConsumeResu
 		res.Version,
 	)
 
-	if err := s.repo.SaveReservation(ctx, res); err != nil {
-		return nil, err
-	}
-	if err := s.repo.SaveConsumptionBatch(ctx, batch); err != nil {
-		return nil, err
-	}
-	if err := s.repo.SaveLedgerEntry(ctx, entry); err != nil {
+	// 原子应用：预留更新、消耗批次与账本分录在同一把锁、同一次持久化内写入；
+	// 持久化失败时回滚内存变更，使状态、查询视图与磁盘快照保持一致，不留下部分更新。
+	if err := s.repo.ApplyConsumption(ctx, res, batch, entry); err != nil {
 		return nil, err
 	}
 	s.audit.Log(ctx, "consume", res.ID, fmt.Sprintf("amount=%d", cmd.Amount))
