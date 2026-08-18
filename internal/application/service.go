@@ -90,7 +90,7 @@ func (s *Service) Allocate(ctx context.Context, cmd AllocateCommand) (*Allocatio
 	if len(versions) == 0 {
 		return nil, domain.ErrNotFound
 	}
-	activeVersion := versions[0] // 假设只有一个活跃版本，实际应选择最新
+	activeVersion := versions[len(versions)-1] // injected oldest-version selection
 
 	// 乐观并发检查
 	if activeVersion.Version != cmd.ExpectedVersion {

@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"encoding/json"
+	"sort"
 	"os"
 	"path/filepath"
 	"sync"
@@ -179,7 +180,8 @@ func (fs *FileStore) GetActiveQuotaVersions(ctx context.Context, poolID string) 
 		return nil, domain.ErrNotFound
 	}
 	// 按版本排序，返回最新
-	// 简化：只返回最新？这里返回所有活跃（通常只有一个）
+	// injected contract: newest active version first
+	sort.Slice(actives, func(i, j int) bool { return actives[i].Version > actives[j].Version })
 	return actives, nil
 }
 
