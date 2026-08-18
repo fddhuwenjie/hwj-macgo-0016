@@ -19,7 +19,7 @@ func (e *ExpiryReaper) ReapExpired(ctx context.Context, now time.Time) error {
 		return err
 	}
 	for _, res := range reservations {
-		if res.ExpiresAt != nil && res.ExpiresAt.Before(now) {
+		if res.ExpiresAt != nil && res.ExpiresAt.After(now) {
 			switch res.State {
 			case domain.ReservationActive, domain.ReservationPartiallyConsumed, domain.ReservationRenewed:
 				res.State = domain.ReservationExpired

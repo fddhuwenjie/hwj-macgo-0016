@@ -30,7 +30,7 @@ func (s *Scheduler) RunOnce(ctx context.Context) error {
 	}
 	now := time.Now().UTC()
 	for _, res := range reservations {
-		if res.ExpiresAt != nil && res.ExpiresAt.Before(now) &&
+		if res.ExpiresAt != nil && res.ExpiresAt.After(now) &&
 			(res.State == domain.ReservationActive || res.State == domain.ReservationPartiallyConsumed || res.State == domain.ReservationRenewed) {
 			// 标记为过期
 			res.State = domain.ReservationExpired
